@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -44,6 +45,7 @@ __version__ = "1.0.0"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CACHE_FILE = SCRIPT_DIR / "steam_names.json"
+FILE_CACHE = SCRIPT_DIR / "file_cache.json"
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".heic", ".heif", ".jxl", ".bmp", ".gif", ".avif"}
 VIDEO_EXT = {".mp4", ".webm", ".mov", ".mkv", ".m4v"}
@@ -68,7 +70,8 @@ CHECK_CHUNK = 1000
 NAME_CHUNK = 200
 SEARCH_PAGE_SIZE = 1000
 TAG_CHUNK = 1000
-EXIF_CHUNK = 500
+EXIF_CHUNK = 200
+CACHE_SAVE_EVERY = 30.0  # seconds; the file cache is saved this often during long steps
 HASH_WORKERS = 4
 SEARCH_WORKERS = 8
 UPLOAD_WORKERS = 4
@@ -354,6 +357,102 @@ class SteamNames:
 
 
 # --------------------------------------------------------------------------------------
+# File cache: tags, capture date and checksum per file, so unchanged files aren't read again
+# --------------------------------------------------------------------------------------
+class FileCache:
+    """normcased path -> {"size", "mtime_ns", "tags", "date", "sha1"}. An entry is used only while
+    the file's size and modified time match. exiftool -P keeps the modified time, but writing
+    a tag changes the size, so the tool updates the entry itself after writing."""
+
+    def __init__(self, path: Optional[Path]):
+        self.path = path
+        self.entries: Dict[str, Dict[str, Any]] = {}
+        self.seen: Set[str] = set()
+        self._saved = time.monotonic()
+        self._lock = threading.RLock()
+        if path and path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("files"), dict):
+                    self.entries = data["files"]
+            except (OSError, ValueError):
+                log.warning("Ignoring unreadable cache %s", path)
+
+    @staticmethod
+    def _stamp(path: Path) -> Tuple[int, int]:
+        st = path.stat()
+        return st.st_size, st.st_mtime_ns
+
+    def get(self, path: Path) -> Dict[str, Any]:
+        """The cached fields for this file, or {} if there are none or the file changed."""
+        key = _key(path)
+        with self._lock:
+            self.seen.add(key)
+            e = self.entries.get(key)
+        if not e:
+            return {}
+        try:
+            if (e.get("size"), e.get("mtime_ns")) != self._stamp(path):
+                return {}
+        except OSError:
+            return {}
+        return e
+
+    def put(self, path: Path, **fields: Any) -> None:
+        """Merge fields into the entry. If the file changed since the entry was made, start afresh."""
+        key = _key(path)
+        with self._lock:
+            self.seen.add(key)
+        try:
+            size, mtime = self._stamp(path)
+        except OSError:
+            return
+        with self._lock:
+            e = self.entries.get(key)
+            if not e or (e.get("size"), e.get("mtime_ns")) != (size, mtime):
+                e = {"size": size, "mtime_ns": mtime}
+            e.update(fields)
+            self.entries[key] = e
+
+    def moved(self, old: Path, new: Path) -> None:
+        with self._lock:
+            e = self.entries.pop(_key(old), None)
+            self.seen.discard(_key(old))
+            if e:
+                self.entries[_key(new)] = e
+                self.seen.add(_key(new))
+
+    def save(self, prune_under: Optional[Path] = None, force: bool = True) -> None:
+        """Write the cache. With prune_under, drop entries for files under that folder that this
+        run didn't see (deleted or renamed)."""
+        if not self.path or (not force and time.monotonic() - self._saved < CACHE_SAVE_EVERY):
+            return
+        with self._lock:
+            self._saved = time.monotonic()
+            entries = {k: dict(v) for k, v in self.entries.items()}
+            if prune_under is not None:
+                prefix = _key(prune_under).rstrip(os.sep) + os.sep
+                entries = {k: v for k, v in entries.items() if k in self.seen or not k.startswith(prefix)}
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            try:
+                tmp.write_text(json.dumps({"version": 1, "files": entries}, separators=(",", ":")), encoding="utf-8")
+                os.replace(tmp, self.path)
+            except OSError as e:
+                log.warning("Could not save %s: %s", self.path, e)
+
+
+def date_to_json(d: Optional[dt.datetime]) -> Optional[str]:
+    return d.isoformat() if d else None
+
+
+def date_from_json(s: Optional[str]) -> Optional[dt.datetime]:
+    try:
+        return dt.datetime.fromisoformat(s) if s else None
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------------------------------
 # exiftool
 # --------------------------------------------------------------------------------------
 def find_exiftool(configured: Optional[str]) -> Optional[str]:
@@ -412,21 +511,26 @@ class ExifTool:
     def version(self) -> str:
         return subprocess.run([self.exe, "-ver"], capture_output=True, text=True, check=True).stdout.strip()
 
-    def read(self, paths: Sequence[Path]) -> Dict[str, Dict[str, Any]]:
-        """normcased path -> {"tags": [...], "date": datetime|None}"""
+    def read(self, paths: Sequence[Path], progress: Optional[Callable[[int], None]] = None) -> Dict[str, Dict[str, Any]]:
+        """normcased path -> {"tags": [...], "date": datetime|None}. progress(n) gets the count done so far."""
         out: Dict[str, Dict[str, Any]] = {}
+        done = 0
         for chunk in chunks(list(paths), EXIF_CHUNK):
+            if STOP.is_set():
+                raise Cancelled()
             res = self._run(["-json", "-TagsList", "-DateTimeOriginal", *[str(p) for p in chunk]])
             text = res.stdout.decode("utf-8", "replace").strip()
-            if not text:
-                if res.returncode:
-                    log.warning("exiftool failed: %s", res.stderr.decode("utf-8", "replace").strip())
-                continue
-            for item in json.loads(text):
-                out[_key(item.get("SourceFile"))] = {
-                    "tags": _as_list(item.get("TagsList")),
-                    "date": parse_exif_date(item.get("DateTimeOriginal")),
-                }
+            if text:
+                for item in json.loads(text):
+                    out[_key(item.get("SourceFile"))] = {
+                        "tags": _as_list(item.get("TagsList")),
+                        "date": parse_exif_date(item.get("DateTimeOriginal")),
+                    }
+            elif res.returncode:
+                log.warning("exiftool failed: %s", res.stderr.decode("utf-8", "replace").strip())
+            done += len(chunk)
+            if progress:
+                progress(done)
         return out
 
     def write(self, jobs: Sequence[WriteJob]) -> None:
@@ -494,8 +598,9 @@ def parallel_map(fn: Callable[[Any], Any], items: Sequence[Any], workers: int, l
 class Run:
     def __init__(self, cfg: Dict[str, Any], args: argparse.Namespace, client: Optional[ImmichClient],
                  exiftool: Optional[ExifTool], steam: SteamNames, out: Callable[[str], None] = None,
-                 ask: Callable[[str], str] = None):
+                 ask: Callable[[str], str] = None, cache: Optional[FileCache] = None):
         self.cfg = cfg
+        self.cache = cache or FileCache(None)
         self.args = args
         self.client = client
         self.exif = exiftool
@@ -512,6 +617,7 @@ class Run:
         self.tag_ids: Dict[str, str] = {}  # tag value -> id, for tags that exist on the server
         self.tagged: Dict[str, Set[str]] = {}  # tag value -> ids of assets that have it
         self.me_id: Optional[str] = None
+        self.scanned = False
 
     def say(self, line: str = "") -> None:
         self.out(line + "\n")
@@ -528,6 +634,13 @@ class Run:
         if not self.parent.is_dir():
             self.say(f"Folder not found: {self.parent}")
             return 2
+        try:
+            return self._execute()
+        finally:
+            # Keep what was read even if the run stops early. Prune deleted files only after a full scan.
+            self.cache.save(prune_under=self.parent if self.scanned else None)
+
+    def _execute(self) -> int:
         if self.upload:
             me = self.client.get_json("/users/me")
             self.me_id = me["id"]
@@ -579,6 +692,7 @@ class Run:
                     f.appid, f.shot_time, _ = parsed
                 self.files.append(f)
         self.folders = FolderIndex(game_dirs)
+        self.scanned = True
 
     def resolve_names(self) -> None:
         appids = sorted({f.appid for f in self.files if f.appid}, key=int)
@@ -617,11 +731,31 @@ class Run:
             self.say("exiftool is needed to write tags into the files. Install it (e.g. 'winget install "
                      "OliverBetz.ExifTool'), or point --exiftool / \"exiftool\" in config.json at it.")
             return False
-        self.say(f"Reading tags from {plural(len(images), 'image')}...")
-        meta = self.exif.read([f.path for f in images])
+        todo = []
         for f in images:
-            m = meta.get(_key(f.path), {"tags": [], "date": None})
-            f.tags, f.exif_date = m["tags"], m["date"]
+            e = self.cache.get(f.path)
+            if "tags" in e:
+                f.tags, f.exif_date = list(e["tags"]), date_from_json(e.get("date"))
+            else:
+                todo.append(f)
+        if todo:
+            cached = len(images) - len(todo)
+            self.say(f"Reading tags from {plural(len(todo), 'image')}"
+                     + (f" ({cached:,} more remembered from earlier runs)" if cached else "") + "...")
+            by_key = {_key(f.path): f for f in todo}
+
+            def progress(n: int) -> None:
+                self.out(f"\r  Reading tags: {n:,}/{len(todo):,}")
+                self.cache.save(force=False)
+
+            meta = self.exif.read([f.path for f in todo], progress)
+            self.out("\n")
+            for k, m in meta.items():
+                f = by_key.get(k)
+                if f:
+                    f.tags, f.exif_date = m["tags"], m["date"]
+                    self.cache.put(f.path, tags=f.tags, date=date_to_json(f.exif_date))
+        for f in images:
             want = tag_value(self.root, f.game)
             f.write_date = bool(f.shot_time and not f.exif_date)
             f.write_tag = want not in f.tags or bool(stale_tags(f.tags, self.root, want)) or f.write_date
@@ -632,9 +766,22 @@ class Run:
         files = self.active()
         if not files:
             return
-        hashes = parallel_map(lambda f: sha1_file(f.path), files, HASH_WORKERS, "Computing checksums", self.out)
-        for f, h in zip(files, hashes):
-            f.sha1 = h
+        todo = []
+        for f in files:
+            f.sha1 = self.cache.get(f.path).get("sha1")
+            if not f.sha1:
+                todo.append(f)
+
+        def hash_one(f: MediaFile) -> None:
+            if STOP.is_set():
+                raise Cancelled()
+            f.sha1 = sha1_file(f.path)
+            self.cache.put(f.path, sha1=f.sha1)
+            self.cache.save(force=False)
+
+        if todo and len(todo) < len(files):
+            self.say(f"{len(files) - len(todo):,} checksums remembered from earlier runs.")
+        parallel_map(hash_one, todo, HASH_WORKERS, "Computing checksums", self.out)
         self.say("Checking which files Immich already has...")
         for chunk_i, chunk in enumerate(chunks(files, CHECK_CHUNK)):
             body = {"assets": [{"id": str(i), "checksum": f.sha1} for i, f in enumerate(chunk)]}
@@ -796,6 +943,7 @@ class Run:
                 if f.target.exists():
                     raise FileExistsError(f"{f.target} already exists")
                 shutil.move(str(f.path), str(f.target))
+                self.cache.moved(f.path, f.target)
                 f.path, f.target = f.target, None
             except OSError as e:
                 self.say(f"  Could not move {self.rel(f.path)}: {e}")
@@ -813,6 +961,10 @@ class Run:
         self.say(f"Writing tags into {plural(len(jobs), 'image')}...")
         self.exif.write(jobs)
         meta = self.exif.read([j.path for j in jobs])
+        for j in jobs:
+            m = meta.get(_key(j.path))
+            if m:  # the file changed, so this replaces the old entry (and its checksum)
+                self.cache.put(j.path, tags=m["tags"], date=date_to_json(m["date"]))
         bad = [j for j in jobs if j.tag not in meta.get(_key(j.path), {}).get("tags", [])]
         if bad:
             self.failures += len(bad)
@@ -897,6 +1049,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--dry-run", action="store_true", help="Show what would happen, then exit without changing anything")
     p.add_argument("--yes", "-y", action="store_true", help="Don't ask for confirmation")
     p.add_argument("--no-upload", action="store_true", help="Only organize and tag local files; don't contact Immich")
+    p.add_argument("--no-cache", action="store_true",
+                   help="Read every file's tags and checksum again instead of using file_cache.json")
     p.add_argument("--exiftool", help="Path to exiftool (default: found on PATH or in the usual install folders)")
     p.add_argument("--config", help="Path to this script's config JSON (default: config.json next to this script)")
     p.add_argument("--server-url", dest="server_url", help="Immich URL (env IMMICH_URL)")
@@ -909,7 +1063,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = None, ask: Callable[[str], str] = None,
          fetch: Callable[[str], Any] = fetch_json, cache_file: Path = CACHE_FILE, exiftool: Any = "auto",
-         steam_delay: float = STEAM_DELAY) -> int:
+         steam_delay: float = STEAM_DELAY, file_cache: Optional[Path] = FILE_CACHE) -> int:
     STOP.clear()
     args = parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING, format="%(message)s")
@@ -947,7 +1101,8 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = None, as
                               user_agent=f"immich-game-screenshot-organizer/{__version__}", logger=log)
     steam = SteamNames(cfg["game_names"], cache_file, fetch, delay=steam_delay)
     try:
-        return Run(cfg, args, client, exiftool, steam, out, ask).execute()
+        cache = FileCache(None if args.no_cache else file_cache)
+        return Run(cfg, args, client, exiftool, steam, out, ask, cache).execute()
     except (KeyboardInterrupt, Cancelled, EOFError):
         STOP.set()
         print("\nCancelled. Run again to pick up where this stopped.", file=sys.stderr)

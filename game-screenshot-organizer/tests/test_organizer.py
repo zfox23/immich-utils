@@ -202,6 +202,49 @@ class SteamNamesTests(unittest.TestCase):
         self.assertNotIn("10", s.cache)
 
 
+class FileCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gso-cache-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.file = self.tmp / "shots" / "a.png"
+        self.file.parent.mkdir()
+        self.file.write_bytes(b"one")
+        self.cache_path = self.tmp / "cache.json"
+
+    def test_hit_after_reload_and_miss_after_change(self):
+        c = g.FileCache(self.cache_path)
+        self.assertEqual(c.get(self.file), {})
+        c.put(self.file, sha1="abc", tags=["T"], date=None)
+        c.save()
+        c2 = g.FileCache(self.cache_path)
+        self.assertEqual(c2.get(self.file)["sha1"], "abc")
+        st = self.file.stat()
+        self.file.write_bytes(b"longer")  # size changes, modified time kept, like exiftool -P
+        os.utime(self.file, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertEqual(c2.get(self.file), {})
+        c2.put(self.file, tags=["U"])
+        self.assertNotIn("sha1", c2.get(self.file))  # stale fields are not carried over
+
+    def test_moved_and_pruned(self):
+        c = g.FileCache(self.cache_path)
+        c.put(self.file, sha1="abc")
+        new = self.tmp / "shots" / "b.png"
+        self.file.rename(new)
+        c.moved(self.file, new)
+        self.assertEqual(c.get(new)["sha1"], "abc")
+        other = self.tmp / "elsewhere.png"
+        other.write_bytes(b"x")
+        c.put(other, sha1="o")
+        c.save()
+        fresh = g.FileCache(self.cache_path)  # a run that sees nothing under shots/
+        fresh.save(prune_under=self.tmp / "shots")
+        self.assertEqual(sorted(g.FileCache(self.cache_path).entries), [g._key(other)])
+
+    def test_unreadable_cache_is_ignored(self):
+        self.cache_path.write_text("not json")
+        self.assertEqual(g.FileCache(self.cache_path).entries, {})
+
+
 # --------------------------------------------------------------------------------------
 # A fake exiftool for end-to-end runs (the real one is tested separately below)
 # --------------------------------------------------------------------------------------
@@ -212,9 +255,13 @@ class FakeExif:
     def __init__(self):
         self.meta = {}
         self.writes = []
+        self.reads = []  # paths read, over all calls
 
-    def read(self, paths):
+    def read(self, paths, progress=None):
         out = {}
+        self.reads.extend(paths)
+        if progress:
+            progress(len(paths))
         for p in paths:
             m = self.meta.get(g._key(p), {"tags": [], "date": None})
             out[g._key(p)] = {"tags": list(m["tags"]), "date": m["date"]}
@@ -239,6 +286,7 @@ class EndToEnd(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.parent = self.tmp / "Game Screenshots"
         self.cache = self.tmp / "steam_names.json"
+        self.file_cache = self.tmp / "file_cache.json"
         self.root_cfg = self.tmp / "root-config.json"
         self.root_cfg.write_text("{}")
         patcher = mock.patch.object(shared_config, "ROOT_CONFIG", self.root_cfg)
@@ -282,7 +330,8 @@ class EndToEnd(unittest.TestCase):
         cfg = self.tmp / "config.json"
         cfg.write_text(json.dumps({"server_url": self.fake.url, "api_key": API_KEY}))
         code = g.main([str(self.parent), "--config", str(cfg), *extra], out=lines.append, ask=lambda _: answer,
-                      fetch=self.steam, cache_file=self.cache, exiftool=self.exif, steam_delay=0)
+                      fetch=self.steam, cache_file=self.cache, exiftool=self.exif, steam_delay=0,
+                      file_cache=self.file_cache)
         return code, "".join(lines)
 
     def tree(self):
@@ -352,14 +401,33 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.fake.tag_values(self.by_name), [f"{ROOT}/Animal Crossing New Horizons"])
         self.assertEqual(sum(1 for a in self.fake.assets.values() if a["originalFileName"] == "old.png"), 2)
 
-        # Second run: nothing left to do, nothing sent.
+        # Second run: nothing left to do, nothing sent. Tags come from the cache (the entries were
+        # refreshed after writing); only files whose content changed get hashed again.
         self.fake.requests.clear()
         self.exif.writes.clear()
-        code, out = self.run_tool("--yes")
+        self.exif.reads.clear()
+        hashed = []
+        real_sha1 = g.sha1_file
+        with mock.patch.object(g, "sha1_file", side_effect=lambda p: hashed.append(p.name) or real_sha1(p)):
+            code, out = self.run_tool("--yes")
+            self.assertEqual(code, 0, out)
+            self.assertIn("Nothing to do.", out)
+            self.assertEqual(self.writes_to_server(), [])
+            self.assertEqual(self.exif.writes, [])
+            self.assertEqual(self.exif.reads, [])
+            self.assertEqual(sorted(hashed), ["1245620_20250101120000_1.png", "2023010112345600-ABC.jpg",
+                                              "2807960_20260912231322_1.png", "old.png"])
+
+            # Third run: nothing is read at all.
+            hashed.clear()
+            code, out = self.run_tool("--yes")
+            self.assertEqual(code, 0, out)
+            self.assertEqual((hashed, self.exif.reads), ([], []))
+
+        # --no-cache reads everything again.
+        code, out = self.run_tool("--yes", "--no-cache")
         self.assertEqual(code, 0, out)
-        self.assertIn("Nothing to do.", out)
-        self.assertEqual(self.writes_to_server(), [])
-        self.assertEqual(self.exif.writes, [])
+        self.assertEqual(len(self.exif.reads), 4)
 
     def test_no_upload_only_organizes(self):
         code, out = self.run_tool("--yes", "--no-upload")
@@ -374,7 +442,8 @@ class EndToEnd(unittest.TestCase):
         cfg.write_text(json.dumps({"server_url": self.fake.url, "api_key": API_KEY}))
         before = self.tree()
         code = g.main([str(self.parent), "--config", str(cfg), "--yes"], out=lines.append, ask=lambda _: "y",
-                      fetch=self.steam, cache_file=self.cache, exiftool=None, steam_delay=0)
+                      fetch=self.steam, cache_file=self.cache, exiftool=None, steam_delay=0,
+                      file_cache=self.file_cache)
         self.assertEqual(code, 2)
         self.assertIn("exiftool is needed", "".join(lines))
         self.assertEqual(self.tree(), before)
@@ -384,7 +453,8 @@ class EndToEnd(unittest.TestCase):
         cfg.write_text(json.dumps({"server_url": self.fake.url, "api_key": "wrong"}))
         with mock.patch("sys.stderr"):
             code = g.main([str(self.parent), "--config", str(cfg), "--yes"], out=lambda s: None,
-                          fetch=self.steam, cache_file=self.cache, exiftool=self.exif, steam_delay=0)
+                          fetch=self.steam, cache_file=self.cache, exiftool=self.exif, steam_delay=0,
+                          file_cache=self.file_cache)
         self.assertEqual(code, 2)
 
 
@@ -439,7 +509,7 @@ class RealExifTool(unittest.TestCase):
                 lines = []
                 code = g.main([str(parent), "--config", str(cfg), "--yes", "--exiftool", EXIFTOOL], out=lines.append,
                               fetch=FakeSteam({"2807960": "Hollow Knight: Silksong"}),
-                              cache_file=self.tmp / "c.json", steam_delay=0)
+                              cache_file=self.tmp / "c.json", steam_delay=0, file_cache=self.tmp / "fc.json")
                 return code, "".join(lines)
             code, out = run()
             self.assertEqual(code, 0, out)

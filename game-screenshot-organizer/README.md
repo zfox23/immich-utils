@@ -49,6 +49,16 @@ A file isn't uploaded again if either of these is true:
 
 A trashed copy on Immich counts as "already there", and the file is listed in the summary.
 
+### The file cache
+
+The first run reads every image's tags and every file's checksum, which takes a while on a big folder: around 25 ms per file for the tags, and the whole file for the checksum.
+
+The tool saves what it reads in `file_cache.json` next to the script. The cache isn't tracked by git. On later runs, only new or changed files are read again. A file counts as changed when its size or modified time is different. After the tool writes a tag, it updates that file's entry itself; exiftool keeps the modified time but the size changes.
+
+- Interrupting a run keeps what was read so far, and the next run continues from there.
+- Entries for files that no longer exist are dropped.
+- If you suspect the cache is wrong, use `--no-cache` to read everything again, or delete the file.
+
 ## Setup
 
 1. Install exiftool: `winget install OliverBetz.ExifTool`. The tool finds it on `PATH` or in the usual install folders. Otherwise, set `"exiftool": "C:\\path\\to\\exiftool.exe"` in `config.json` or pass `--exiftool`.
@@ -77,9 +87,10 @@ python game-screenshot-organizer/game_screenshot_organizer.py "F:\Game Screensho
 
 | Option        | What it does                                                         |
 |---------------|----------------------------------------------------------------------|
-| `--dry-run`   | Prints the summary and a per-file list of what would happen, then exits. It only reads from Immich and doesn't touch files (apart from the Steam name cache). |
+| `--dry-run`   | Prints the summary and a per-file list of what would happen, then exits. It only reads from Immich and doesn't touch files (apart from the two cache files). |
 | `--yes`, `-y` | Doesn't ask for confirmation, e.g. for a scheduled task.             |
 | `--no-upload` | Only moves and tags local files. Immich isn't contacted.             |
+| `--no-cache`  | Reads every file again instead of using `file_cache.json`.          |
 | `--exiftool`  | Path to exiftool.                                                    |
 | `--verbose`   | Prints more detail, including exiftool's messages.                   |
 
