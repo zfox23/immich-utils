@@ -1,0 +1,9 @@
+{
+  "screenshots_folder": "F:\\Game Screenshots",
+  "tag_root": "Game Screenshots",
+  "steam_folder": "Steam",
+  "ignore_folders": ["thumbnails"],
+  "game_names": {
+    "3000000000": "Name for a non-Steam game shortcut"
+  }
+}

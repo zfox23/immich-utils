@@ -1,16 +1,45 @@
 """Test helper: a tiny threaded HTTP server for fake Immich APIs.
 
 Subclass FakeServer and implement `handle(method, path, query, body, api_key)`. Return
-`(status, obj)` to send JSON, or `(status, bytes)` to send raw bytes.
+`(status, obj)` to send JSON, or `(status, bytes)` to send raw bytes. A JSON request body
+arrives decoded; any other body (e.g. a multipart upload) arrives as a RawBody.
 """
 
 from __future__ import annotations
 
+import email.parser
+import email.policy
 import json
 import threading
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
+
+
+@dataclass
+class RawBody:
+    data: bytes
+    content_type: str
+    headers: Dict[str, str]
+
+    def header(self, name: str) -> Optional[str]:
+        for k, v in self.headers.items():
+            if k.lower() == name.lower():
+                return v
+        return None
+
+    def form(self) -> Dict[str, Any]:
+        """Parse multipart/form-data: text fields as str, file fields as (filename, bytes)."""
+        msg = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
+            f"Content-Type: {self.content_type}\r\n\r\n".encode() + self.data)
+        out: Dict[str, Any] = {}
+        for part in msg.iter_parts():
+            name = part.get_param("name", header="content-disposition")
+            payload = part.get_payload(decode=True)
+            filename = part.get_filename()
+            out[name] = (filename, payload) if filename is not None else payload.decode("utf-8")
+        return out
 
 
 class FakeServer:
@@ -33,7 +62,13 @@ class FakeServer:
                 q = {k: v[0] for k, v in parse_qs(u.query).items()}
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
-                body = json.loads(raw) if raw else None
+                ctype = self.headers.get("Content-Type") or ""
+                if not raw:
+                    body = None
+                elif ctype.startswith("application/json") or not ctype:
+                    body = json.loads(raw)
+                else:
+                    body = RawBody(raw, ctype, dict(self.headers.items()))
                 with fake.lock:
                     fake.requests.append((method, u.path))
                 code, payload = fake.handle(method, u.path, q, body, self.headers.get("x-api-key"))

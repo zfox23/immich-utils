@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
+import mimetypes
 import socket
 import ssl
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, Optional
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, Mapping, Optional, Union
 
 RETRY_BASE_DELAY = 2.0  # seconds; doubles on each retry
 
@@ -67,12 +71,16 @@ class ImmichClient:
 
     def _open(self, method: str, path: str, params=None, body=None):
         data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        return self._send(method, path, params, data, headers)
+
+    def _send(self, method: str, path: str, params=None, data=None, headers: Optional[Dict[str, str]] = None):
         req = urllib.request.Request(self._url(path, params), data=data, method=method)
         req.add_header("x-api-key", self.api_key)
         req.add_header("Accept", "application/json")
         req.add_header("User-Agent", self.user_agent)
-        if data is not None:
-            req.add_header("Content-Type", "application/json")
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
         return self._opener.open(req, timeout=self.timeout)
 
     def _with_retries(self, method: str, path: str, fn: Callable[[], Any]) -> Any:
@@ -120,5 +128,65 @@ class ImmichClient:
     def post_json(self, path: str, body: Any, params: Optional[Dict[str, Any]] = None) -> Any:
         return self.request_json("POST", path, params, body)
 
+    def put_json(self, path: str, body: Any, params: Optional[Dict[str, Any]] = None) -> Any:
+        return self.request_json("PUT", path, params, body)
+
     def delete_json(self, path: str, body: Any = None, params: Optional[Dict[str, Any]] = None) -> Any:
         return self.request_json("DELETE", path, params, body)
+
+    def upload_file(self, path: str, file_field: str, file_path: Union[str, Path], fields: Mapping[str, str],
+                    headers: Optional[Mapping[str, str]] = None, content_type: Optional[str] = None) -> Any:
+        """POST a multipart/form-data request with one file, streamed from disk. Returns the decoded JSON."""
+
+        def do():
+            body = MultipartFile(file_field, Path(file_path), fields, content_type)
+            try:
+                h = {"Content-Type": body.content_type, "Content-Length": str(body.length)}
+                h.update(headers or {})
+                with self._send("POST", path, None, body, h) as resp:
+                    raw = resp.read()
+                    return json.loads(raw.decode("utf-8")) if raw.strip() else None
+            finally:
+                body.close()
+
+        return self._with_retries("POST", path, do)
+
+
+class MultipartFile(io.RawIOBase):
+    """A readable multipart/form-data body: text fields, then one file read from disk in blocks."""
+
+    def __init__(self, file_field: str, file_path: Path, fields: Mapping[str, str], content_type: Optional[str] = None):
+        super().__init__()
+        boundary = "----immich-utils-" + uuid.uuid4().hex
+        self.content_type = f"multipart/form-data; boundary={boundary}"
+        ctype = content_type or mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+        head = b""
+        for name, value in fields.items():
+            head += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n").encode("utf-8")
+            head += str(value).encode("utf-8") + b"\r\n"
+        quoted = file_path.name.replace("\\", "\\\\").replace('"', '\\"')
+        head += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{quoted}\"\r\n"
+                 f"Content-Type: {ctype}\r\n\r\n").encode("utf-8")
+        tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+        size = file_path.stat().st_size
+        self.length = len(head) + size + len(tail)
+        self._parts = [io.BytesIO(head), open(file_path, "rb"), io.BytesIO(tail)]
+        self._i = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, n: int = -1) -> bytes:
+        out = b""
+        while self._i < len(self._parts) and (n < 0 or len(out) < n):
+            chunk = self._parts[self._i].read(-1 if n < 0 else n - len(out))
+            if chunk:
+                out += chunk
+            else:
+                self._i += 1
+        return out
+
+    def close(self) -> None:
+        for p in self._parts:
+            p.close()
+        super().close()
