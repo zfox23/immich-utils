@@ -71,6 +71,7 @@ NAME_CHUNK = 200
 SEARCH_PAGE_SIZE = 1000
 TAG_CHUNK = 1000
 EXIF_CHUNK = 200
+WRITE_CHUNK = 50  # files per exiftool write; also how often progress updates and Ctrl-C can stop
 CACHE_SAVE_EVERY = 30.0  # seconds; the file cache is saved this often during long steps
 HASH_WORKERS = 4
 SEARCH_WORKERS = 8
@@ -245,6 +246,15 @@ def iso_local(when: dt.datetime) -> str:
     return when.astimezone().isoformat(timespec="milliseconds")
 
 
+def fmt_duration(seconds: float) -> str:
+    s = int(seconds + 0.5)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m {s % 60:02d}s"
+    return f"{s // 3600}h {s % 3600 // 60:02d}m"
+
+
 def plural(n: int, word: str) -> str:
     return f"{n:,} {word}" + ("" if n == 1 else "s")
 
@@ -410,8 +420,16 @@ class FileCache:
         with self._lock:
             e = self.entries.get(key)
             if not e or (e.get("size"), e.get("mtime_ns")) != (size, mtime):
+                # The file changed (usually: a tag was written). Its old checksum and the asset it
+                # matched still identify it on Immich, so keep those.
+                old = e or {}
                 e = {"size": size, "mtime_ns": mtime}
-            e.update(fields)
+                prev = old.get("sha1") or old.get("prev_sha1")
+                if prev:
+                    e["prev_sha1"] = prev
+                if old.get("asset_id"):
+                    e["asset_id"] = old["asset_id"]
+            e.update({k: v for k, v in fields.items() if v is not None})
             self.entries[key] = e
 
     def moved(self, old: Path, new: Path) -> None:
@@ -504,7 +522,24 @@ class ExifTool:
             cmd = [self.exe, "-charset", "filename=utf8", "-@", argfile]
             if common:
                 cmd += ["-common_args", "-charset", "filename=utf8", *common]
-            return subprocess.run(cmd, capture_output=True)
+            # Own process group, so Ctrl-C reaches only this script and exiftool is never stopped
+            # in the middle of rewriting a file.
+            kw: Dict[str, Any] = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+                                  else {"start_new_session": True})
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+            try:
+                out, err = proc.communicate()
+            except KeyboardInterrupt:
+                STOP.set()
+                sys.stderr.write("\nStopping after the current batch of files (Ctrl-C again to stop now)...\n")
+                sys.stderr.flush()
+                try:
+                    out, err = proc.communicate()
+                except KeyboardInterrupt:
+                    proc.kill()
+                    proc.communicate()
+                    raise
+            return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
         finally:
             os.unlink(argfile)
 
@@ -516,8 +551,6 @@ class ExifTool:
         out: Dict[str, Dict[str, Any]] = {}
         done = 0
         for chunk in chunks(list(paths), EXIF_CHUNK):
-            if STOP.is_set():
-                raise Cancelled()
             res = self._run(["-json", "-TagsList", "-DateTimeOriginal", *[str(p) for p in chunk]])
             text = res.stdout.decode("utf-8", "replace").strip()
             if text:
@@ -748,13 +781,19 @@ class Run:
                 self.out(f"\r  Reading tags: {n:,}/{len(todo):,}")
                 self.cache.save(force=False)
 
-            meta = self.exif.read([f.path for f in todo], progress)
+            done = 0
+            for chunk in chunks(todo, EXIF_CHUNK):
+                meta = self.exif.read([f.path for f in chunk])
+                for k, m in meta.items():
+                    f = by_key.get(k)
+                    if f:
+                        f.tags, f.exif_date = m["tags"], m["date"]
+                        self.cache.put(f.path, tags=f.tags, date=date_to_json(f.exif_date))
+                done += len(chunk)
+                progress(done)
+                if STOP.is_set():
+                    raise Cancelled()
             self.out("\n")
-            for k, m in meta.items():
-                f = by_key.get(k)
-                if f:
-                    f.tags, f.exif_date = m["tags"], m["date"]
-                    self.cache.put(f.path, tags=f.tags, date=date_to_json(f.exif_date))
         for f in images:
             want = tag_value(self.root, f.game)
             f.write_date = bool(f.shot_time and not f.exif_date)
@@ -783,14 +822,11 @@ class Run:
             self.say(f"{len(files) - len(todo):,} checksums remembered from earlier runs.")
         parallel_map(hash_one, todo, HASH_WORKERS, "Computing checksums", self.out)
         self.say("Checking which files Immich already has...")
-        for chunk_i, chunk in enumerate(chunks(files, CHECK_CHUNK)):
-            body = {"assets": [{"id": str(i), "checksum": f.sha1} for i, f in enumerate(chunk)]}
-            res = self.client.post_json("/assets/bulk-upload-check", body) or {}
-            for r in res.get("results") or []:
-                f = chunk[int(r["id"])]
-                if r.get("action") == "reject" and r.get("assetId"):
-                    f.asset_id = r["assetId"]
-                    f.found_by = "trash" if r.get("isTrashed") else "checksum"
+        self.bulk_check([(f, f.sha1) for f in files])
+        # Files changed since an earlier run (a tag written, then the run stopped before uploading)
+        # may be on Immich under their checksum from before the change.
+        prev = [(f, self.cache.get(f.path).get("prev_sha1")) for f in files if not f.asset_id]
+        self.bulk_check([(f, h) for f, h in prev if h and h != f.sha1])
         self.load_server_tags()
         rest = [f for f in files if not f.asset_id]
         names = sorted({f.path.name for f in rest})
@@ -806,12 +842,26 @@ class Run:
         for f in rest:
             when = capture_time(f)
             tagged = self.tagged.get(tag_value(self.root, f.game), set())
-            # Same name and either taken around the same time, or already tagged with this game
-            # (a file this tool uploaded and has tagged since, so its checksum changed).
-            for a in sorted(by_name.get(f.path.name, []), key=lambda a: a["id"] not in tagged):
-                if a["id"] in tagged or name_match(a, when):
+            known = self.cache.get(f.path).get("asset_id")
+            # Same name and one of: the asset this file matched before its tag was written (an
+            # interrupted run), already tagged with this game (uploaded, then tagged locally), or
+            # taken around the same time.
+            for a in sorted(by_name.get(f.path.name, []), key=lambda a: (a["id"] != known, a["id"] not in tagged)):
+                if a["id"] == known or a["id"] in tagged or name_match(a, when):
                     f.asset_id, f.found_by = a["id"], "filename"
                     break
+
+    def bulk_check(self, pairs: List[Tuple[MediaFile, str]]) -> None:
+        for chunk in chunks(pairs, CHECK_CHUNK):
+            body = {"assets": [{"id": str(i), "checksum": h} for i, (_, h) in enumerate(chunk)]}
+            res = self.client.post_json("/assets/bulk-upload-check", body) or {}
+            for r in res.get("results") or []:
+                f = chunk[int(r["id"])][0]
+                if r.get("action") == "reject" and r.get("assetId"):
+                    f.asset_id = r["assetId"]
+                    f.found_by = "trash" if r.get("isTrashed") else "checksum"
+                    if f.found_by == "checksum":
+                        self.cache.put(f.path, asset_id=f.asset_id)
 
     def load_server_tags(self) -> None:
         wanted = {tag_value(self.root, f.game) for f in self.active()}
@@ -951,21 +1001,40 @@ class Run:
                 self.failures += 1
 
     def write_tags(self) -> None:
-        jobs = []
+        work: List[Tuple[MediaFile, WriteJob]] = []
         for f in self.active():
             if f.write_tag:
                 want = tag_value(self.root, f.game)
-                jobs.append(WriteJob(f.path, want, stale_tags(f.tags, self.root, want), f.shot_time if f.write_date else None))
-        if not jobs:
+                work.append((f, WriteJob(f.path, want, stale_tags(f.tags, self.root, want),
+                                         f.shot_time if f.write_date else None)))
+        if not work:
             return
-        self.say(f"Writing tags into {plural(len(jobs), 'image')}...")
-        self.exif.write(jobs)
-        meta = self.exif.read([j.path for j in jobs])
-        for j in jobs:
-            m = meta.get(_key(j.path))
-            if m:  # the file changed, so this replaces the old entry (and its checksum)
-                self.cache.put(j.path, tags=m["tags"], date=date_to_json(m["date"]))
-        bad = [j for j in jobs if j.tag not in meta.get(_key(j.path), {}).get("tags", [])]
+        self.say(f"Writing tags into {plural(len(work), 'image')} (Ctrl-C stops safely after the current batch)...")
+        bad: List[WriteJob] = []
+        done = 0
+        start = time.monotonic()
+        for batch in chunks(work, WRITE_CHUNK):
+            jobs = [j for _, j in batch]
+            self.exif.write(jobs)
+            meta = self.exif.read([j.path for j in jobs])
+            for f, j in batch:
+                m = meta.get(_key(j.path))
+                if m:  # the file changed, so this replaces the old entry (and its checksum)
+                    known = f.asset_id if f.found_by in ("checksum", "filename") else None
+                    self.cache.put(j.path, tags=m["tags"], date=date_to_json(m["date"]), asset_id=known)
+                if not m or j.tag not in m["tags"]:
+                    bad.append(j)
+            done += len(batch)
+            elapsed = time.monotonic() - start
+            left = elapsed / done * (len(work) - done)
+            self.out(f"\r  Writing tags: {done:,}/{len(work):,}"
+                     + (f", about {fmt_duration(left)} left" if done < len(work) else f" in {fmt_duration(elapsed)}")
+                     + " " * 10)
+            self.cache.save(force=False)
+            if STOP.is_set():
+                self.out("\n")
+                raise Cancelled()
+        self.out("\n")
         if bad:
             self.failures += len(bad)
             self.say(f"  exiftool could not tag {plural(len(bad), 'file')} (run with --verbose for details):")

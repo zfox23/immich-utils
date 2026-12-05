@@ -59,6 +59,14 @@ The tool saves what it reads in `file_cache.json` next to the script. The cache 
 - Entries for files that no longer exist are dropped.
 - If you suspect the cache is wrong, use `--no-cache` to read everything again, or delete the file.
 
+### Stopping a run
+
+You can press Ctrl-C at any point.
+
+- **While tags are being written,** the files in the current batch (50 at a time) are finished first, so no file is left half-written. Press Ctrl-C again to stop immediately. exiftool writes to a temporary file and replaces the original only when it's done, so even then the original is safe.
+- **Writing the tags is the slow step** on a hard drive, because exiftool rewrites every file in full. A progress line shows how far it has got and roughly how much time is left.
+- **On the next run, files that were already tagged aren't written again.** Files that were already on Immich aren't uploaded again either: the cache remembers which asset each file matched, and its checksum from before the tag was written.
+
 ## Setup
 
 1. Install exiftool: `winget install OliverBetz.ExifTool`. The tool finds it on `PATH` or in the usual install folders. Otherwise, set `"exiftool": "C:\\path\\to\\exiftool.exe"` in `config.json` or pass `--exiftool`.

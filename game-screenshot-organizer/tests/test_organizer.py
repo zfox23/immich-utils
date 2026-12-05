@@ -202,6 +202,46 @@ class SteamNamesTests(unittest.TestCase):
         self.assertNotIn("10", s.cache)
 
 
+class ExifToolCtrlC(unittest.TestCase):
+    """Ctrl-C while exiftool runs: wait for this batch to finish, then signal the stop."""
+
+    class Proc:
+        def __init__(self, interrupts):
+            self.interrupts = interrupts
+            self.killed = False
+            self.returncode = 0
+
+        def communicate(self):
+            if self.interrupts:
+                self.interrupts -= 1
+                raise KeyboardInterrupt()
+            return b"[]", b""
+
+        def kill(self):
+            self.killed = True
+
+    def setUp(self):
+        g.STOP.clear()
+        self.addCleanup(g.STOP.clear)
+
+    def test_first_ctrl_c_finishes_the_batch(self):
+        proc = self.Proc(1)
+        with mock.patch.object(g.subprocess, "Popen", return_value=proc) as popen, mock.patch("sys.stderr"):
+            res = g.ExifTool("exiftool")._run(["-ver"])
+        self.assertEqual(res.stdout, b"[]")
+        self.assertFalse(proc.killed)
+        self.assertTrue(g.STOP.is_set())
+        kw = popen.call_args.kwargs
+        self.assertTrue(kw.get("creationflags") or kw.get("start_new_session"))
+
+    def test_second_ctrl_c_kills_exiftool(self):
+        proc = self.Proc(2)
+        with mock.patch.object(g.subprocess, "Popen", return_value=proc), mock.patch("sys.stderr"):
+            with self.assertRaises(KeyboardInterrupt):
+                g.ExifTool("exiftool")._run(["-ver"])
+        self.assertTrue(proc.killed)
+
+
 class FileCacheTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gso-cache-"))
@@ -428,6 +468,45 @@ class EndToEnd(unittest.TestCase):
         code, out = self.run_tool("--yes", "--no-cache")
         self.assertEqual(code, 0, out)
         self.assertEqual(len(self.exif.reads), 4)
+
+    def test_stop_while_writing_tags_then_resume(self):
+        # Ctrl-C during "Writing tags" lets the current batch finish (the real ExifTool sets STOP),
+        # then the run stops before uploading. The file tagged so far was already on Immich by
+        # checksum; its checksum has changed now and its date doesn't match the server's, so the
+        # next run must recognize it from the cache instead of uploading it again.
+        written = []
+
+        def write_then_stop(jobs):
+            FakeExif.write(self.exif, jobs)
+            written.extend(j.path.name for j in jobs)
+            g.STOP.set()
+
+        with mock.patch.object(g, "WRITE_CHUNK", 1), mock.patch.object(self.exif, "write", side_effect=write_then_stop):
+            code, out = self.run_tool("--yes")
+        self.assertEqual(code, 130, out)
+        self.assertEqual(written, ["2023010112345600-ABC.jpg"])
+        self.assertIn("Writing tags: 1/4", out)
+        self.assertEqual(self.fake.uploads, [])
+
+        code, out = self.run_tool("--yes")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Writing tags: 3/3 in", out)
+        self.assertEqual(sorted(u["filename"] for u in self.fake.uploads),
+                         ["1245620_20250101120000_1.png", "2807960_20260912231322_1.png", "clip.mp4"])
+        self.assertEqual(self.fake.tag_values(self.on_server), [f"{ROOT}/Animal Crossing New Horizons"])
+
+    def test_previous_checksum_finds_asset_without_asset_id(self):
+        # A cache written by an older version knows the checksum from before the tag was written,
+        # but not the asset id. The previous checksum alone must be enough.
+        jpg = self.parent / "Animal Crossing New Horizons" / "2023010112345600-ABC.jpg"
+        c = g.FileCache(self.file_cache)
+        c.put(jpg, sha1=g.sha1_file(jpg))
+        c.save()
+        self.exif.write([g.WriteJob(jpg, f"{ROOT}/Animal Crossing New Horizons", [], None)])  # changes the file
+        code, out = self.run_tool("--yes")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("2023010112345600-ABC.jpg", [u["filename"] for u in self.fake.uploads])
+        self.assertEqual(self.fake.tag_values(self.on_server), [f"{ROOT}/Animal Crossing New Horizons"])
 
     def test_no_upload_only_organizes(self):
         code, out = self.run_tool("--yes", "--no-upload")
